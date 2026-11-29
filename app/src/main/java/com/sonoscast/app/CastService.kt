@@ -9,6 +9,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.net.wifi.WifiManager
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
@@ -46,6 +48,7 @@ class CastService : Service() {
         const val ACTION_STOP = "com.sonoscast.app.STOP"
         private const val CHANNEL = "cast"
         private const val NOTIF_ID = 1
+        private const val SYSTEM_STOP_MSG = "Transmisión detenida por el sistema — toca para reanudar"
 
         fun startIntent(ctx: Context, code: Int, data: Intent, devices: List<SonosDevice>, mode: UriMode) =
             Intent(ctx, CastService::class.java).apply {
@@ -71,13 +74,19 @@ class CastService : Service() {
     private var devices: List<SonosDevice> = emptyList()
     private val volumes = ConcurrentHashMap<String, Int>()
     private var savedVolume = -1
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiLockLL: WifiManager.WifiLock? = null
     @Volatile private var active = false
     @Volatile private var capturing = false
 
     private val projCb = object : MediaProjection.Callback() {
         override fun onStop() {
             Log.d(TAG, "projection stopped")
-            stopAll("Captura detenida")
+            if (active) {
+                stopAll(SYSTEM_STOP_MSG)
+                postResumeNotification()
+            }
         }
     }
 
@@ -108,6 +117,7 @@ class CastService : Service() {
         active = true
         CastState.running.value = true
         CastState.status.value = "Iniciando..."
+        acquireLocks()
 
         try {
             val data = i.getParcelableExtra<Intent>("data") ?: throw IllegalStateException("sin datos de captura")
@@ -145,7 +155,9 @@ class CastService : Service() {
                     stopAll("Error al iniciar en Sonos: ${r.body.take(120)}")
                     return@launch
                 }
-                CastState.status.value = "Transmitiendo a " + devs.joinToString { it.name }
+                val okMsg = "Transmitiendo a " + devs.joinToString { it.name }
+                CastState.status.value = okMsg
+                launch { watchdog(devs[0], url, okMsg) }
                 setupVolume(devs)
             }
             scope.launch {
@@ -219,6 +231,91 @@ class CastService : Service() {
         volumes[devs[0].uuid]?.let { v -> Handler(Looper.getMainLooper()).post { provider?.currentVolume = v } }
     }
 
+    private fun postResumeNotification() {
+        try {
+            val pi = PendingIntent.getActivity(
+                this, 2, Intent(this, StartCastActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = Notification.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_cast)
+                .setContentTitle("Sonos Cast")
+                .setContentText(SYSTEM_STOP_MSG)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(2, n)
+        } catch (e: Exception) {
+            Log.d(TAG, "resume notif: $e")
+        }
+    }
+
+    private fun acquireLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SonosCast:cast").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "wakelock: $e")
+        }
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            // LOW_LATENCY only applies while the screen is on; HIGH_PERF keeps Wi-Fi out of
+            // power-save while locked. Hold both.
+            @Suppress("DEPRECATION")
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SonosCast:wifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            wifiLockLL = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "SonosCast:wifiLL").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "wifilock: $e")
+        }
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLockLL?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        wakeLock = null
+        wifiLock = null
+        wifiLockLL = null
+    }
+
+    private suspend fun watchdog(coord: SonosDevice, url: String, name: String) {
+        delay(8000)
+        val backoffs = longArrayOf(4000, 8000, 15000)
+        var zero = 0
+        var attempts = 0
+        var lastAttempt = 0L
+        while (active) {
+            if ((server?.clientCount ?: 0) > 0) {
+                if (attempts > 0) CastState.status.value = name
+                zero = 0
+                attempts = 0
+            } else {
+                val st = SonosController.getTransportState(coord.ip)
+                zero++
+                Log.d(TAG, "watchdog: no clients (#$zero), transport=$st")
+                val wait = backoffs[minOf(attempts, backoffs.size - 1)]
+                if (zero >= 2 && System.currentTimeMillis() - lastAttempt >= wait) {
+                    Log.d(TAG, "watchdog: reconnecting Sonos (attempt ${attempts + 1})")
+                    CastState.status.value = "Reconectando…"
+                    lastAttempt = System.currentTimeMillis()
+                    attempts++
+                    val r = SonosController.restartStream(coord.ip, url)
+                    if (!r.ok) Log.d(TAG, "restart failed: ${r.body}")
+                }
+            }
+            delay(2000)
+        }
+    }
+
     private fun requestTileRefresh() {
         try {
             TileService.requestListeningState(this, ComponentName(this, CastTileService::class.java))
@@ -279,6 +376,7 @@ class CastService : Service() {
         try { session?.isActive = false; session?.release() } catch (_: Exception) {}
         session = null
         provider = null
+        releaseLocks()
         if (savedVolume >= 0) {
             try {
                 (getSystemService(Context.AUDIO_SERVICE) as AudioManager)

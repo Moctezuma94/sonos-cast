@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.os.Bundle
 import android.view.View
 import android.widget.CheckBox
@@ -100,6 +103,22 @@ class MainActivity : AppCompatActivity() {
                     if (r && ip != null) append("\nIP del teléfono: $ip  |  Clientes: $c")
                 }
             }.collect { status.text = it }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val btn = findViewById<MaterialButton>(R.id.btnBattery)
+        btn.visibility = if (pm.isIgnoringBatteryOptimizations(packageName)) View.GONE else View.VISIBLE
+        btn.setOnClickListener {
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                )
+            } catch (e: Exception) {
+                toast("No disponible en este dispositivo")
+            }
         }
     }
 

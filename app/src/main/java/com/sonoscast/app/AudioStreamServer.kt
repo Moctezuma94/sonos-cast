@@ -34,6 +34,19 @@ class AudioStreamServer(private val port: Int = 8090) {
                 }
             }
         }
+        // Reaper: a client whose write has been blocked >10 s (peer stopped reading) is closed,
+        // which unblocks its thread and drops clientCount so the watchdog reconnects Sonos.
+        thread(name = "stream-reaper", isDaemon = true) {
+            while (!ss.isClosed) {
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+                val now = System.currentTimeMillis()
+                for (c in clients) if (now - c.lastWrite > 10_000) {
+                    Log.d(tag, "closing stalled client")
+                    clients.remove(c)
+                    c.close()
+                }
+            }
+        }
         Log.d(tag, "stream server listening on $port")
     }
 
@@ -69,6 +82,7 @@ class AudioStreamServer(private val port: Int = 8090) {
     private inner class Client(val sock: Socket) {
         // ~2 s of audio assuming ~4 KB chunks
         val q = ArrayBlockingQueue<ByteArray>(88)
+        @Volatile var lastWrite = System.currentTimeMillis()
 
         fun close() { try { sock.close() } catch (_: Exception) {} }
 
@@ -93,9 +107,14 @@ class AudioStreamServer(private val port: Int = 8090) {
                 out.write(wavHeader())
                 out.flush()
                 clients.add(this)
+                // 250 ms of silence (44100 Hz * 4 bytes / 4): fed in real time when no audio arrives,
+                // so Sonos never starves its buffer and drops the stream.
+                val silence = ByteArray(44100)
+                lastWrite = System.currentTimeMillis()
                 while (!sock.isClosed) {
-                    val chunk = q.poll(1, TimeUnit.SECONDS) ?: continue
+                    val chunk = q.poll(250, TimeUnit.MILLISECONDS) ?: silence
                     out.write(chunk)
+                    lastWrite = System.currentTimeMillis()
                 }
             } catch (e: Exception) {
                 Log.d(tag, "client ended: $e")

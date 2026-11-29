@@ -88,6 +88,17 @@ object SonosController {
             "</item></DIDL-Lite>"
     }
 
+    fun getTransportState(ip: String): String? {
+        val r = avt(ip, "GetTransportInfo", listOf("InstanceID" to "0"))
+        if (!r.ok) return null
+        return Regex("<CurrentTransportState>([^<]*)</CurrentTransportState>").find(r.body)?.groupValues?.get(1)
+    }
+
+    fun restartStream(coordIp: String, streamUrl: String): SoapResult {
+        val r = setUri(coordIp, streamUrl, didl(streamUrl))
+        return if (r.ok) play(coordIp) else r
+    }
+
     fun startCast(devices: List<SonosDevice>, streamUrl: String): SoapResult {
         if (devices.isEmpty()) return SoapResult(false, "sin bocinas")
         val coord = devices[0]
