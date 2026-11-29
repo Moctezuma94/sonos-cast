@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Sonos Cast</string>
+    <string name="shortcut_cast">Transmitir</string>
+</resources>
